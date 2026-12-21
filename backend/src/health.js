@@ -2,6 +2,7 @@ const config = require('./config');
 const { getRpcServer } = require('./stellar/soroban');
 const logger = require('./logger');
 const { getDatabaseIntegrityStatus } = require('./db/integrity');
+const { applySecurityHeaders } = require('./middleware/securityHeaders');
 
 let sorobanHealthy = true;
 let databaseHealthy = true;
@@ -162,14 +163,45 @@ function setDbInitialized(value) {
   dbInitialized = Boolean(value);
 }
 
+/**
+ * Send a health payload with the same reconciled security headers applied by
+ * the global header middleware, so health responses never bypass the edge
+ * policy (see docs/security-headers.md).
+ */
+function sendHealthResponse(res, statusCode, payload) {
+  if (typeof applySecurityHeaders === 'function') {
+    applySecurityHeaders(res);
+  }
+  res.status(statusCode);
+  res.set('Cache-Control', 'no-store');
+  return res.json(payload);
+}
+
+function registerHealthRoutes(app) {
+  app.get('/health', (req, res) => {
+    const status = getHealthStatus();
+    return sendHealthResponse(res, status.status === 'ok' ? 200 : 503, status);
+  });
+
+  app.get('/health/ready', (req, res) => {
+    const readiness = getReadinessStatus();
+    return sendHealthResponse(res, readiness.ready ? 200 : 503, readiness);
+  });
+
+  app.get('/health/metrics', (req, res) => {
+    return sendHealthResponse(res, 200, getHealthMetrics());
+  });
+}
+
 module.exports = {
   getHealthStatus,
   getHealthMetrics,
   getReadinessStatus,
-  getHealthStatus,
   startHealthProbe,
   setSorobanHealthy,
   setDatabaseHealthy,
   setDbInitialized,
+  sendHealthResponse,
+  registerHealthRoutes,
   _getLastProbeAt: () => lastProbeAt,
 };

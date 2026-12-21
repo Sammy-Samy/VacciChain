@@ -25,9 +25,75 @@ const router = express.Router();
 
 function adminOnly(req, res, next) {
   if (req.user?.role !== 'admin') {
+    audit({
+      actor: req.user?.wallet || 'anonymous',
+      action: 'admin.authorization',
+      target: req.originalUrl,
+      result: 'failure',
+      meta: { reason: 'admin_role_required', method: req.method, role: req.user?.role || null },
+    });
     return res.status(403).json({ error: 'Admin access required' });
   }
   next();
+}
+
+/**
+ * Extracts a human-readable reason for an administrative mutation from the
+ * request body (or query string) so it can be recorded in the audit log.
+ */
+function extractReason(req) {
+  const raw = req.body?.reason ?? req.query?.reason;
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed.slice(0, 500) : null;
+}
+
+/**
+ * Wraps an administrative mutation handler so that every outcome (success,
+ * client error, or thrown exception) is recorded in the audit log with the
+ * actor, target, reason, and outcome.
+ */
+function auditedMutation({ action, target }) {
+  return (handler) => async (req, res, next) => {
+    const actor = req.user?.wallet || 'unknown';
+    const resolvedTarget = typeof target === 'function' ? target(req) : target;
+    const reason = extractReason(req);
+    const baseMeta = { method: req.method, path: req.originalUrl };
+    if (reason) baseMeta.reason = reason;
+
+    let recorded = false;
+    const record = (result, extra = {}) => {
+      if (recorded) return;
+      recorded = true;
+      audit({
+        actor,
+        action,
+        target: resolvedTarget,
+        result,
+        meta: { ...baseMeta, ...extra },
+      });
+    };
+
+    const originalJson = res.json.bind(res);
+    res.json = (body) => {
+      const status = res.statusCode;
+      if (status >= 400) {
+        record('failure', { status, error: body?.error || body?.message || 'request_failed' });
+      } else {
+        record('success', { status });
+      }
+      return originalJson(body);
+    };
+
+    try {
+      await handler(req, res, next);
+    } catch (err) {
+      record('failure', { status: 500, error: err.message });
+      if (!res.headersSent) {
+        sendError(req, res, 500, ERROR_CODES.INTERNAL_ERROR, err.message);
+      }
+    }
+  };
 }
 
 
@@ -102,30 +168,24 @@ function adminOnly(req, res, next) {
  * Idempotency: re-adding an already-authorized issuer is a no-op that returns
  * 200 with `already_authorized: true` (the contract call is not re-submitted).
  */
-router.post('/issuers', adminAuthMiddleware, adminOnly, validate(addIssuerSchema), async (req, res) => {
-  const { address } = req.body;
+router.post(
+  '/issuers',
+  adminAuthMiddleware,
+  adminOnly,
+  validate(addIssuerSchema),
+  auditedMutation({ action: 'admin.add_issuer', target: (req) => req.body?.address })(async (req, res) => {
+    const { address } = req.body;
 
-  try {
     const alreadyAuthorized = await isAuthorizedIssuer(address);
     if (alreadyAuthorized) {
-      audit({
-        actor: req.user.wallet,
-        action: 'admin.add_issuer',
-        result: 'noop',
-        meta: { address, reason: 'already_authorized' },
-      });
       return res.status(200).json({ address, authorized: true, already_authorized: true });
     }
 
     const result = await addIssuer(address);
     invalidateCache(address);
-    audit({ actor: req.user.wallet, action: 'admin.add_issuer', result: 'success', meta: { address, hash: result.hash } });
     res.status(201).json({ address, authorized: true, already_authorized: false, hash: result.hash });
-  } catch (err) {
-    audit({ actor: req.user.wallet, action: 'admin.add_issuer', result: 'failure', meta: { address, error: err.message } });
-    sendError(req, res, 500, ERROR_CODES.INTERNAL_ERROR, err.message);
-  }
-});
+  }),
+);
 
 /**
  * DELETE /admin/issuers/:wallet
@@ -135,34 +195,26 @@ router.post('/issuers', adminAuthMiddleware, adminOnly, validate(addIssuerSchema
  * that returns 200 with `already_revoked: true` (the contract call is not
  * re-submitted).
  */
-router.delete('/issuers/:wallet', adminAuthMiddleware, adminOnly, async (req, res) => {
-  const { wallet } = req.params;
-  if (!isValidStellarPublicKey(wallet)) {
-    return res.status(400).json({ error: 'Invalid Stellar public key' });
-  }
+router.delete(
+  '/issuers/:wallet',
+  adminAuthMiddleware,
+  adminOnly,
+  auditedMutation({ action: 'admin.revoke_issuer', target: (req) => req.params.wallet })(async (req, res) => {
+    const { wallet } = req.params;
+    if (!isValidStellarPublicKey(wallet)) {
+      return res.status(400).json({ error: 'Invalid Stellar public key' });
+    }
 
-  try {
     const authorized = await isAuthorizedIssuer(wallet);
     if (!authorized) {
-      audit({
-        actor: req.user.wallet,
-        action: 'admin.revoke_issuer',
-        target: wallet,
-        result: 'noop',
-        meta: { reason: 'not_authorized' },
-      });
       return res.status(200).json({ wallet, authorized: false, already_revoked: true });
     }
 
     const result = await revokeIssuer(wallet);
     invalidateCache(wallet);
-    audit({ actor: req.user.wallet, action: 'admin.revoke_issuer', target: wallet, result: 'success', meta: { hash: result.hash } });
     res.json({ wallet, authorized: false, already_revoked: false, hash: result.hash });
-  } catch (err) {
-    audit({ actor: req.user.wallet, action: 'admin.revoke_issuer', target: wallet, result: 'failure', meta: { error: err.message } });
-    sendError(req, res, 500, ERROR_CODES.INTERNAL_ERROR, err.message);
-  }
-});
+  }),
+);
 
 /**
  * GET /admin/issuers
@@ -292,19 +344,23 @@ router.get('/audit', adminAuthMiddleware, adminOnly, (req, res) => {
  * POST /admin/api-keys
  * Body: { label: string }
  */
-router.post('/api-keys', adminAuthMiddleware, adminOnly, validate(createApiKeySchema), (req, res) => {
-  const { label } = req.body;
-  const scopes = normalizeScopes(req.body.scopes);
-  if (scopes === null) {
-    return res.status(400).json({ error: 'scopes must be an array of strings' });
-  }
+router.post(
+  '/api-keys',
+  adminAuthMiddleware,
+  adminOnly,
+  validate(createApiKeySchema),
+  auditedMutation({ action: 'api_key.create', target: (req) => req.body?.label })((req, res) => {
+    const { label } = req.body;
+    const scopes = normalizeScopes(req.body.scopes);
+    if (scopes === null) {
+      return res.status(400).json({ error: 'scopes must be an array of strings' });
+    }
 
-  const rawKey  = generateApiKey();
-  const keyHash = hashApiKey(rawKey);
-  const id      = crypto.randomUUID();
-  const createdAt = new Date().toISOString();
+    const rawKey  = generateApiKey();
+    const keyHash = hashApiKey(rawKey);
+    const id      = crypto.randomUUID();
+    const createdAt = new Date().toISOString();
 
-  try {
     insertApiKey({
       id,
       key_hash: keyHash,
@@ -313,13 +369,9 @@ router.post('/api-keys', adminAuthMiddleware, adminOnly, validate(createApiKeySc
       created_at: createdAt,
       rotated_from: null,
     });
-    audit({ actor: req.user.wallet, action: 'api_key.create', target: id, result: 'success', meta: { label: label.trim(), scopes } });
     res.status(201).json({ id, label: label.trim(), scopes, created_at: createdAt, key: rawKey });
-  } catch (err) {
-    audit({ actor: req.user.wallet, action: 'api_key.create', target: id, result: 'failure', meta: { error: err.message } });
-    res.status(500).json({ error: err.message });
-  }
-});
+  }),
+);
 
 router.get('/api-keys', adminAuthMiddleware, adminOnly, (_req, res) => {
   res.json(listApiKeys());
@@ -332,24 +384,25 @@ router.get('/api-keys', adminAuthMiddleware, adminOnly, (_req, res) => {
  * is revoked and linked to the new one via rotated_from; the new raw key is
  * returned exactly once.
  */
-router.post('/api-keys/:id/rotate', adminAuthMiddleware, adminOnly, (req, res) => {
-  const oldId = req.params.id;
-  const existing = listApiKeys().find((k) => k.id === oldId);
-  if (!existing) {
-    audit({ actor: req.user.wallet, action: 'api_key.rotate', target: oldId, result: 'failure', meta: { error: 'not found' } });
-    return res.status(404).json({ error: 'API key not found' });
-  }
-  if (existing.revoked_at) {
-    audit({ actor: req.user.wallet, action: 'api_key.rotate', target: oldId, result: 'failure', meta: { error: 'already revoked' } });
-    return res.status(409).json({ error: 'API key already revoked' });
-  }
+router.post(
+  '/api-keys/:id/rotate',
+  adminAuthMiddleware,
+  adminOnly,
+  auditedMutation({ action: 'api_key.rotate', target: (req) => req.params.id })((req, res) => {
+    const oldId = req.params.id;
+    const existing = listApiKeys().find((k) => k.id === oldId);
+    if (!existing) {
+      return res.status(404).json({ error: 'API key not found' });
+    }
+    if (existing.revoked_at) {
+      return res.status(409).json({ error: 'API key already revoked' });
+    }
 
-  const rawKey  = generateApiKey();
-  const keyHash = hashApiKey(rawKey);
-  const newId   = crypto.randomUUID();
-  const createdAt = new Date().toISOString();
+    const rawKey  = generateApiKey();
+    const keyHash = hashApiKey(rawKey);
+    const newId   = crypto.randomUUID();
+    const createdAt = new Date().toISOString();
 
-  try {
     insertApiKey({
       id: newId,
       key_hash: keyHash,
@@ -359,7 +412,6 @@ router.post('/api-keys/:id/rotate', adminAuthMiddleware, adminOnly, (req, res) =
       rotated_from: oldId,
     });
     revokeApiKey(oldId);
-    audit({ actor: req.user.wallet, action: 'api_key.rotate', target: oldId, result: 'success', meta: { new_id: newId } });
     res.status(201).json({
       id: newId,
       label: existing.label,
@@ -368,11 +420,8 @@ router.post('/api-keys/:id/rotate', adminAuthMiddleware, adminOnly, (req, res) =
       rotated_from: oldId,
       key: rawKey,
     });
-  } catch (err) {
-    audit({ actor: req.user.wallet, action: 'api_key.rotate', target: oldId, result: 'failure', meta: { error: err.message } });
-    res.status(500).json({ error: err.message });
-  }
-});
+  }),
+);
 
 /**
  * PATCH /admin/api-keys/:id/scopes
@@ -380,45 +429,40 @@ router.post('/api-keys/:id/rotate', adminAuthMiddleware, adminOnly, (req, res) =
  *
  * Replaces the scope set of an existing, non-revoked key.
  */
-router.patch('/api-keys/:id/scopes', adminAuthMiddleware, adminOnly, (req, res) => {
-  const id = req.params.id;
-  const scopes = normalizeScopes(req.body.scopes);
-  if (scopes === null || scopes.length === 0) {
-    audit({ actor: req.user.wallet, action: 'api_key.scope', target: id, result: 'failure', meta: { error: 'invalid scopes' } });
-    return res.status(400).json({ error: 'scopes must be a non-empty array of strings' });
-  }
+router.patch(
+  '/api-keys/:id/scopes',
+  adminAuthMiddleware,
+  adminOnly,
+  auditedMutation({ action: 'api_key.scope', target: (req) => req.params.id })((req, res) => {
+    const id = req.params.id;
+    const scopes = normalizeScopes(req.body.scopes);
+    if (scopes === null || scopes.length === 0) {
+      return res.status(400).json({ error: 'scopes must be a non-empty array of strings' });
+    }
 
-  const existing = listApiKeys().find((k) => k.id === id);
-  if (!existing) {
-    audit({ actor: req.user.wallet, action: 'api_key.scope', target: id, result: 'failure', meta: { error: 'not found' } });
-    return res.status(404).json({ error: 'API key not found' });
-  }
-  if (existing.revoked_at) {
-    audit({ actor: req.user.wallet, action: 'api_key.scope', target: id, result: 'failure', meta: { error: 'already revoked' } });
-    return res.status(409).json({ error: 'API key already revoked' });
-  }
+    const existing = listApiKeys().find((k) => k.id === id);
+    if (!existing) {
+      return res.status(404).json({ error: 'API key not found' });
+    }
+    if (existing.revoked_at) {
+      return res.status(409).json({ error: 'API key already revoked' });
+    }
 
-  try {
     updateApiKeyScopes(id, scopes);
-    audit({ actor: req.user.wallet, action: 'api_key.scope', target: id, result: 'success', meta: { scopes } });
     res.json({ id, scopes });
-  } catch (err) {
-    audit({ actor: req.user.wallet, action: 'api_key.scope', target: id, result: 'failure', meta: { error: err.message } });
-    res.status(500).json({ error: err.message });
-  }
-});
+  }),
+);
 
-router.delete('/api-keys/:id', adminAuthMiddleware, adminOnly, (req, res) => {
-  const id = req.params.id;
-  try {
+router.delete(
+  '/api-keys/:id',
+  adminAuthMiddleware,
+  adminOnly,
+  auditedMutation({ action: 'api_key.revoke', target: (req) => req.params.id })((req, res) => {
+    const id = req.params.id;
     revokeApiKey(id);
-    audit({ actor: req.user.wallet, action: 'api_key.revoke', target: id, result: 'success' });
     res.json({ revoked: true });
-  } catch (err) {
-    audit({ actor: req.user.wallet, action: 'api_key.revoke', target: id, result: 'failure', meta: { error: err.message } });
-    res.status(500).json({ error: err.message });
-  }
-});
+  }),
+);
 
 // ── JWT key rotation ──────────────────────────────────────────────────────────
 
@@ -468,10 +512,14 @@ router.delete('/api-keys/:id', adminAuthMiddleware, adminOnly, (req, res) => {
  *
  * Requires admin role.
  */
-router.post('/jwt/rotate', adminAuthMiddleware, adminOnly, validate(rotateJwtSchema), (req, res) => {
-  const { new_secret, new_kid, reload_from_env } = req.body;
+router.post(
+  '/jwt/rotate',
+  adminAuthMiddleware,
+  adminOnly,
+  validate(rotateJwtSchema),
+  auditedMutation({ action: 'admin.jwt_rotate', target: () => 'jwt-signing-key' })((req, res) => {
+    const { new_secret, new_kid, reload_from_env } = req.body;
 
-  try {
     if (reload_from_env) {
       reloadFromEnv();
       return res.json({ rotated: true, method: 'env_reload' });
@@ -479,10 +527,8 @@ router.post('/jwt/rotate', adminAuthMiddleware, adminOnly, validate(rotateJwtSch
 
     rotateKey({ newSecret: new_secret, newKid: new_kid });
     res.json({ rotated: true, method: 'inline', kid: new_kid || 'auto' });
-  } catch (err) {
-    sendError(req, res, 500, ERROR_CODES.INTERNAL_ERROR, err.message);
-  }
-});
+  }),
+);
 
 // ── Multi-sig proposal management ─────────────────────────────────────────────
 
@@ -534,26 +580,32 @@ router.post('/jwt/rotate', adminAuthMiddleware, adminOnly, validate(rotateJwtSch
  * "approved" and the initiator can re-submit the original request with
  * the proposal_id to execute it.
  */
-router.post('/multisig/approve', adminAuthMiddleware, adminOnly, validate(approveProposalSchema), (req, res) => {
-  const { proposal_id } = req.body;
+router.post(
+  '/multisig/approve',
+  adminAuthMiddleware,
+  adminOnly,
+  validate(approveProposalSchema),
+  auditedMutation({ action: 'admin.multisig_approve', target: (req) => req.body?.proposal_id })((req, res) => {
+    const { proposal_id } = req.body;
 
-  try {
-    const proposal = approveProposal(proposal_id, req.user.wallet);
-    res.json({
-      proposal_id: proposal.id,
-      operation: proposal.operation,
-      approvals: proposal.approvals.size,
-      status: proposal.status,
-      expires_at: new Date(proposal.expiresAt).toISOString(),
-    });
-  } catch (err) {
-    const status = err.message.includes('not found') ? 404
-      : err.message.includes('expired') ? 410
-      : err.message.includes('not a registered') ? 403
-      : 400;
-    res.status(status).json({ error: err.message });
-  }
-});
+    try {
+      const proposal = approveProposal(proposal_id, req.user.wallet);
+      res.json({
+        proposal_id: proposal.id,
+        operation: proposal.operation,
+        approvals: proposal.approvals.size,
+        status: proposal.status,
+        expires_at: new Date(proposal.expiresAt).toISOString(),
+      });
+    } catch (err) {
+      const status = err.message.includes('not found') ? 404
+        : err.message.includes('expired') ? 410
+        : err.message.includes('not a registered') ? 403
+        : 400;
+      res.status(status).json({ error: err.message });
+    }
+  }),
+);
 
 /**
  * GET /admin/multisig/proposals/:id
@@ -594,35 +646,17 @@ router.get('/retention/policies', adminAuthMiddleware, adminOnly, (_req, res) =>
  * always protected and never deleted by this job. The purge action itself
  * is recorded in the audit log.
  */
-router.post('/retention/purge', adminAuthMiddleware, adminOnly, validate(purgeRetentionSchema), (req, res) => {
-  const { data_classes: dataClasses, dry_run: dryRun = false } = req.body || {};
+router.post(
+  '/retention/purge',
+  adminAuthMiddleware,
+  adminOnly,
+  validate(purgeRetentionSchema),
+  auditedMutation({ action: 'admin.retention_purge', target: () => 'retention' })((req, res) => {
+    const { data_classes: dataClasses, dry_run: dryRun = false } = req.body || {};
 
-  try {
     const result = runRetentionPurge({ dataClasses, dryRun });
-
-    if (!dryRun) {
-      audit({
-        actor: req.user.wallet,
-        action: 'admin.retention_purge',
-        result: 'success',
-        meta: {
-          data_classes: result.purged.map((p) => p.data_class),
-          deleted: result.purged.reduce((sum, p) => sum + p.deleted, 0),
-          skipped_protected: result.skipped,
-        },
-      });
-    }
-
     res.json(result);
-  } catch (err) {
-    audit({
-      actor: req.user.wallet,
-      action: 'admin.retention_purge',
-      result: 'failure',
-      meta: { error: err.message },
-    });
-    res.status(500).json({ error: err.message });
-  }
-});
+  }),
+);
 
 module.exports = router;

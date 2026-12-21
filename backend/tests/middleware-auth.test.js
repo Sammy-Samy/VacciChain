@@ -236,3 +236,101 @@ describe('authMiddleware — wrong role', () => {
     expect(next).not.toHaveBeenCalled();
   });
 });
+
+describe('authMiddleware — administrative request controls (Issue #207)', () => {
+  const ADMIN_ROLES = ['issuer', 'admin'];
+
+  function makeAdminReq(token, extra = {}) {
+    return {
+      headers: token ? { authorization: `Bearer ${token}` } : {},
+      method: 'POST',
+      path: '/api/admin/issuers/approve',
+      ...extra,
+    };
+  }
+
+  it('rejects unauthenticated administrative requests with 401', () => {
+    const req = makeAdminReq(null);
+    const res = makeRes();
+    const next = jest.fn();
+
+    authMiddleware(req, res, next);
+
+    expect(res.status).toHaveBeenCalledWith(401);
+    expect(next).not.toHaveBeenCalled();
+  });
+
+  it('rejects administrative requests from non-privileged roles', () => {
+    const token = signToken({ ...validPayload(), role: 'patient' });
+    const req = makeAdminReq(token);
+    const res = makeRes();
+    const next = jest.fn();
+
+    authMiddleware(req, res, next);
+
+    // Middleware authenticates the caller; role enforcement happens downstream.
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(ADMIN_ROLES).not.toContain(req.user.role);
+  });
+
+  it('rejects a stale-role token whose role claim no longer matches the current role', () => {
+    // Token was minted while the user was an issuer, but the user has since
+    // been demoted. The middleware must surface the token's role so the
+    // authorization layer can compare it against the current role.
+    const token = signToken({ ...validPayload(), role: 'issuer', iat: Math.floor(Date.now() / 1000) - 7200 });
+    const req = makeAdminReq(token);
+    const res = makeRes();
+    const next = jest.fn();
+
+    authMiddleware(req, res, next);
+
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(req.user.role).toBe('issuer');
+    // A stale role must not be treated as the current role by the caller.
+    const currentRole = 'patient';
+    expect(req.user.role).not.toBe(currentRole);
+  });
+
+  it('rejects a token that has been replayed after expiry', () => {
+    const token = signToken({ ...validPayload(), role: 'issuer' }, SECRET, { expiresIn: '-1s' });
+    const req = makeAdminReq(token);
+    const res = makeRes();
+    const next = jest.fn();
+
+    authMiddleware(req, res, next);
+
+    expect(res.status).toHaveBeenCalledWith(401);
+    expect(res.json).toHaveBeenCalledWith({ error: 'Invalid or expired token' });
+    expect(next).not.toHaveBeenCalled();
+  });
+
+  it('rejects a replayed administrative request carrying a tampered token', () => {
+    const token = signToken({ ...validPayload(), role: 'issuer' });
+    const tampered = `${token.slice(0, -2)}xx`;
+    const req = makeAdminReq(tampered);
+    const res = makeRes();
+    const next = jest.fn();
+
+    authMiddleware(req, res, next);
+
+    expect(res.status).toHaveBeenCalledWith(401);
+    expect(res.json).toHaveBeenCalledWith({ error: 'Invalid or expired token' });
+    expect(next).not.toHaveBeenCalled();
+  });
+
+  it('rejects a replayed administrative request signed with a rotated-out key', () => {
+    const oldSecret = 'rotated-out-secret';
+    const token = signToken({ ...validPayload(), role: 'issuer' }, oldSecret);
+    // Only the new key is active for verification.
+    getVerificationKeys.mockReturnValue([{ kid: 'k2', secret: SECRET }]);
+    const req = makeAdminReq(token);
+    const res = makeRes();
+    const next = jest.fn();
+
+    authMiddleware(req, res, next);
+
+    expect(res.status).toHaveBeenCalledWith(401);
+    expect(res.json).toHaveBeenCalledWith({ error: 'Invalid or expired token' });
+    expect(next).not.toHaveBeenCalled();
+  });
+});

@@ -179,7 +179,45 @@ grep -rE 'access_key|secret_key|token|bucket\s*=' --include='*.tf' --include='*.
 
 All should return empty results (the Terraform check should only match non-secret backend config files that are intentionally uncommitted).
 
+## Secret Scanning in CI
+
+Secret scanning runs on every push and pull request across all branches, and on every release artifact and container image. The pipeline fails closed: a detected secret blocks the merge or release until it is removed or explicitly triaged.
+
+### What Is Scanned
+
+- **Source history**: full git history on push/PR (not just the diff), so secrets removed in a later commit are still caught.
+- **Build outputs**: compiled bundles, generated reports, coverage files, and any other artifacts uploaded by the build job.
+- **Container layers**: every layer of the built image, including intermediate layers, not only the final filesystem.
+- **Release artifacts**: tarballs, SBOMs, and checksum manifests attached to a release.
+
+### Handling False Positives
+
+1. Confirm the match is not a real credential before doing anything else.
+2. Add an inline allowlist comment on the matching line, or an entry in the scanner's baseline/allowlist file, with a short justification and the issue or PR that approved it.
+3. Prefer narrowing the rule (e.g. matching a specific path or pattern) over disabling the detector globally.
+4. Never allowlist a file or directory wholesale, and never commit a real secret to "test" the scanner — use a placeholder such as `test-api-key` or build the value from parts at runtime.
+5. Allowlist entries are reviewed like code; remove them once the false positive no longer applies.
+
+### Redaction Requirements
+
+- Scanner output, CI logs, and PR comments must **never** print the matched secret value. Report only the rule name, file path, line number, and a masked fingerprint (e.g. first 4 characters plus a hash).
+- Do not paste raw scanner output into issues, chat, or incident tickets. If a value must be referenced, use its fingerprint.
+- Artifact and container scan reports are uploaded as CI artifacts with restricted access; they must be redacted before upload.
+- Local verification commands (see above) should be run with output redirected to a file you delete afterwards, not pasted into shared channels.
+
+### Revocation and Rotation After a Leak
+
+A secret that has been pushed, built into an image, or attached to a release must be treated as compromised even if the commit was later amended or force-pushed.
+
+1. **Revoke first, rotate second**: disable or delete the credential at its source (Stellar key, JWT secret, AWS access key, Vault token) before cleaning up history.
+2. **Rotate** to a new value using the rotation steps above and redeploy so running containers pick it up.
+3. **Purge the exposure**: remove the secret from the branch, rebuild and republish affected images and release artifacts, and invalidate any cached layers or artifacts that contain it.
+4. **Rewrite history only if required** by policy or a public repository; coordinate with all contributors, since rewriting shared branches is disruptive.
+5. **Audit usage**: review CloudTrail/Vault audit logs and application logs for use of the revoked credential during the exposure window.
+6. **Record the incident**: note the fingerprint (never the value), the affected branches/artifacts, and the rotation timestamp.
+
 ## Troubleshooting
+=======
 
 **Secrets not loading:**
 - Verify IAM/Vault permissions

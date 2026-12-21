@@ -36,9 +36,15 @@ regex = '''(?i)(api[_-]?key|apikey)["\s:=]+[A-Za-z0-9_\-]{20,}'''
 tags = ["api", "key"]
 
 # Allowlist for false positives
+#
+# NOTE: This allowlist is intentionally narrow. Anything added here must be
+# justified in the comment above the entry and reviewed by a security owner.
+# See docs/security/secret-scanning.md for the false-positive handling and
+# secret revocation procedure.
 [allowlist]
 description = "Allowlist for known false positives"
 paths = [
+  # Documentation and examples (never contain live credentials)
   '''\.env\.example$''',
   '''env\.example$''',
   '''\.md$''',
@@ -46,6 +52,40 @@ paths = [
   '''.*\.test\.js$''',
   '''.*\.spec\.js$''',
   '''__mocks__/.*''',
+
+  # Dependency lockfiles: integrity hashes and registry URLs are not secrets
+  '''(^|/)package-lock\.json$''',
+  '''(^|/)yarn\.lock$''',
+  '''(^|/)pnpm-lock\.yaml$''',
+  '''(^|/)Cargo\.lock$''',
+  '''(^|/)go\.sum$''',
+  '''(^|/)poetry\.lock$''',
+  '''(^|/)Gemfile\.lock$''',
+
+  # Build output and generated artifacts (scanned separately, see below)
+  '''(^|/)dist/''',
+  '''(^|/)build/''',
+  '''(^|/)out/''',
+  '''(^|/)coverage/''',
+  '''(^|/)\.next/''',
+  '''(^|/)\.nuxt/''',
+  '''(^|/)node_modules/''',
+  '''(^|/)target/''',
+  '''(^|/)\.turbo/''',
+  '''(^|/)\.cache/''',
+
+  # Generated reports (SARIF/JSON/HTML) produced by CI tooling
+  '''(^|/)reports/''',
+  '''(^|/)artifacts/''',
+  '''.*\.sarif$''',
+  '''.*\.lcov$''',
+  '''.*junit.*\.xml$''',
+
+  # Container layer / image extraction paths used by artifact scans
+  '''(^|/)\.container-layers/''',
+  '''(^|/)image-rootfs/''',
+  '''(^|/)oci-layout/''',
+  '''(^|/)blobs/sha256/''',
 ]
 
 # Allowlist specific patterns that are not real secrets
@@ -69,3 +109,26 @@ stopwords = [
   "your-secret-here",
   "replace-me",
 ]
+
+# ---------------------------------------------------------------------------
+# Scanning notes (Backlog 204)
+# ---------------------------------------------------------------------------
+# 1. Source history: `gitleaks git --config .gitleaks.toml --redact` runs on
+#    every push and pull request (see .github/workflows/secret-scanning.yml).
+#    `--redact` guarantees secret contents are never printed to logs.
+# 2. Build outputs: `gitleaks dir --config .gitleaks.toml --redact` scans the
+#    working tree after `npm run build`; build/ and dist/ are excluded from the
+#    history scan only so they can be scanned explicitly as artifacts.
+# 3. Release artifacts: tarballs/zips are unpacked into `artifacts/` and
+#    scanned with `gitleaks dir --redact`; findings are reported as rule IDs
+#    and file paths only.
+# 4. Container images: layers are extracted with `docker save` into
+#    `.container-layers/` and scanned with `gitleaks dir --redact`. The
+#    extracted layers are deleted immediately after the scan.
+# 5. False positives: add a narrowly scoped entry to the allowlist above with
+#    a justifying comment, or use an inline `gitleaks:allow` comment on the
+#    exact line. Never allowlist a whole directory that can hold real secrets.
+# 6. Revocation: any confirmed finding must be rotated/revoked immediately,
+#    regardless of whether it was later allowlisted. See
+#    docs/security/secret-scanning.md for the step-by-step runbook.
+# ---------------------------------------------------------------------------

@@ -3,20 +3,32 @@ name: Secret Scanning with Gitleaks
 on:
   push:
     branches:
-      - main
-      - develop
+      - '**'
   pull_request:
     branches:
-      - main
-      - develop
+      - '**'
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
 
 # Least privilege: read-only access to repository contents.
 permissions:
   contents: read
 
+concurrency:
+  group: gitleaks-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Never print secret values: Gitleaks redacts findings in its reports.
+  GITLEAKS_ENABLE_SUMMARY: 'true'
+  GITLEAKS_ENABLE_UPLOAD_ARTIFACT: 'false'
+  GITLEAKS_CONFIG: '.gitleaks.toml'
+  REPORT_DIR: 'security-reports'
+
 jobs:
   gitleaks:
-    name: Scan for Secrets
+    name: Scan Source History for Secrets
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -27,16 +39,231 @@ jobs:
         with:
           fetch-depth: 0  # Fetch all history for all branches and tags
 
-      - name: Run Gitleaks
+      - name: Prepare report directory
+        run: mkdir -p "$REPORT_DIR"
+
+      - name: Run Gitleaks (source history)
+        id: gitleaks
         uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2.3.9
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }} # Optional: for Gitleaks Pro
+          GITLEAKS_CONFIG: ${{ env.GITLEAKS_CONFIG }}
+          GITLEAKS_ENABLE_SUMMARY: ${{ env.GITLEAKS_ENABLE_SUMMARY }}
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: ${{ env.GITLEAKS_ENABLE_UPLOAD_ARTIFACT }}
+          GITLEAKS_ARGS: --redact --report-format json --report-path ${{ env.REPORT_DIR }}/gitleaks-source.json
 
-      - name: Upload Gitleaks Report
-        if: failure()
+      - name: Upload redacted Gitleaks report
+        if: always()
         uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
         with:
-          name: gitleaks-report
-          path: gitleaks-report.json
+          name: gitleaks-source-report
+          path: ${{ env.REPORT_DIR }}/gitleaks-source.json
           retention-days: 30
+          if-no-files-found: ignore
+
+      - name: Fail on secret findings
+        if: steps.gitleaks.outcome == 'failure'
+        run: |
+          echo "::error::Secret scanning detected potential secrets in source history. See the redacted report artifact."
+          exit 1
+
+  build-output-scan:
+    name: Scan Build Outputs for Secrets
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+
+      - name: Prepare report directory
+        run: mkdir -p "$REPORT_DIR"
+
+      - name: Install Gitleaks CLI
+        run: |
+          set -euo pipefail
+          GITLEAKS_VERSION="8.21.2"
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            | tar -xz -C /usr/local/bin gitleaks
+          gitleaks version
+
+      - name: Build project outputs
+        run: |
+          set -euo pipefail
+          mkdir -p build-output
+          if [ -f package.json ]; then
+            if [ -f package-lock.json ]; then npm ci --ignore-scripts || true; fi
+            npm run build --if-present || true
+          fi
+          if [ -f Makefile ]; then make build || true; fi
+          # Collect any generated artifacts into a single directory for scanning.
+          for d in dist build out target; do
+            if [ -d "$d" ]; then cp -R "$d" "build-output/$d" 2>/dev/null || true; fi
+          done
+
+      - name: Scan build outputs with Gitleaks (redacted)
+        id: scan
+        run: |
+          set -euo pipefail
+          if [ -z "$(ls -A build-output 2>/dev/null)" ]; then
+            echo "No build outputs found to scan."
+            echo '[]' > "$REPORT_DIR/gitleaks-build-output.json"
+            exit 0
+          fi
+          gitleaks detect \
+            --no-git \
+            --source build-output \
+            --redact \
+            --report-format json \
+            --report-path "$REPORT_DIR/gitleaks-build-output.json" \
+            --exit-code 1 || echo "FINDINGS=true" >> "$GITHUB_ENV"
+
+      - name: Upload redacted build output report
+        if: always()
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+        with:
+          name: gitleaks-build-output-report
+          path: ${{ env.REPORT_DIR }}/gitleaks-build-output.json
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: Fail on build output findings
+        if: env.FINDINGS == 'true'
+        run: |
+          echo "::error::Secret scanning detected potential secrets in build outputs. See the redacted report artifact."
+          exit 1
+
+  container-scan:
+    name: Scan Container Layers for Secrets
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Prepare report directory
+        run: mkdir -p "$REPORT_DIR"
+
+      - name: Install Trivy
+        run: |
+          set -euo pipefail
+          TRIVY_VERSION="0.55.2"
+          curl -sSfL "https://raw.githubusercontent.com/aquasecurity/trivy/v${TRIVY_VERSION}/contrib/install.sh" \
+            | sh -s -- -b /usr/local/bin "v${TRIVY_VERSION}"
+          trivy --version
+
+      - name: Build container image (if Dockerfile present)
+        id: build
+        run: |
+          set -euo pipefail
+          if [ -f Dockerfile ]; then
+            docker build -t local-scan-image:ci .
+            echo "IMAGE=local-scan-image:ci" >> "$GITHUB_OUTPUT"
+          else
+            echo "No Dockerfile found; skipping container scan."
+            echo "IMAGE=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Scan container image for secrets (redacted)
+        if: steps.build.outputs.IMAGE != ''
+        id: trivy
+        run: |
+          set -euo pipefail
+          trivy image \
+            --scanners secret \
+            --redact \
+            --format json \
+            --output "$REPORT_DIR/trivy-container-secrets.json" \
+            --exit-code 1 \
+            "${{ steps.build.outputs.IMAGE }}" || echo "FINDINGS=true" >> "$GITHUB_ENV"
+
+      - name: Upload redacted container scan report
+        if: always()
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+        with:
+          name: trivy-container-secrets-report
+          path: ${{ env.REPORT_DIR }}/trivy-container-secrets.json
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: Fail on container secret findings
+        if: env.FINDINGS == 'true'
+        run: |
+          echo "::error::Secret scanning detected potential secrets in container layers. See the redacted report artifact."
+          exit 1
+
+  release-artifact-scan:
+    name: Scan Release Artifacts for Secrets
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+
+      - name: Prepare report directory
+        run: mkdir -p "$REPORT_DIR"
+
+      - name: Install Gitleaks CLI
+        run: |
+          set -euo pipefail
+          GITLEAKS_VERSION="8.21.2"
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            | tar -xz -C /usr/local/bin gitleaks
+          gitleaks version
+
+      - name: Download latest release artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-artifacts
+          if gh release view --json assets --jq '.assets[].name' > /tmp/assets.txt 2>/dev/null && [ -s /tmp/assets.txt ]; then
+            gh release download --pattern '*' --dir release-artifacts || true
+          else
+            echo "No release assets found to scan."
+          fi
+
+      - name: Scan release artifacts with Gitleaks (redacted)
+        id: scan
+        run: |
+          set -euo pipefail
+          if [ -z "$(ls -A release-artifacts 2>/dev/null)" ]; then
+            echo "No release artifacts found to scan."
+            echo '[]' > "$REPORT_DIR/gitleaks-release-artifacts.json"
+            exit 0
+          fi
+          gitleaks detect \
+            --no-git \
+            --source release-artifacts \
+            --redact \
+            --report-format json \
+            --report-path "$REPORT_DIR/gitleaks-release-artifacts.json" \
+            --exit-code 1 || echo "FINDINGS=true" >> "$GITHUB_ENV"
+
+      - name: Upload redacted release artifact report
+        if: always()
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+        with:
+          name: gitleaks-release-artifacts-report
+          path: ${{ env.REPORT_DIR }}/gitleaks-release-artifacts.json
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: Fail on release artifact findings
+        if: env.FINDINGS == 'true'
+        run: |
+          echo "::error::Secret scanning detected potential secrets in release artifacts. See the redacted report artifact."
+          exit 1
+</｜｜DSML｜｜ parameter>
+</｜｜DSML｜｜ invoke>
+</｜｜DSML｜｜ calls>

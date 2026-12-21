@@ -77,4 +77,93 @@ describe('Security Headers', () => {
       // API responses should not allow any resource loading
     });
   });
+
+  describe('Response classes', () => {
+    const expectCoreHeaders = (response) => {
+      expect(response.headers['x-content-type-options']).toBe('nosniff');
+      expect(response.headers['x-frame-options']).toBe('DENY');
+      expect(response.headers['referrer-policy']).toBe('strict-origin-when-cross-origin');
+      expect(response.headers['content-security-policy']).toBeDefined();
+      expect(response.headers['permissions-policy']).toBeDefined();
+    };
+
+    it('should include security headers on health responses', async () => {
+      const response = await request(app).get('/health');
+
+      expect(response.status).toBe(200);
+      expectCoreHeaders(response);
+    });
+
+    it('should include security headers on API responses', async () => {
+      const response = await request(app).get('/v1/status');
+
+      expectCoreHeaders(response);
+    });
+
+    it('should include security headers on error responses', async () => {
+      const response = await request(app).get('/v1/nonexistent-endpoint');
+
+      expect(response.status).toBeGreaterThanOrEqual(400);
+      expectCoreHeaders(response);
+    });
+
+    it('should include security headers on redirect responses', async () => {
+      const response = await request(app).get('/redirect-test');
+
+      expect([301, 302, 307, 308]).toContain(response.status);
+      expectCoreHeaders(response);
+    });
+
+    it('should include security headers on HTML responses', async () => {
+      const response = await request(app).get('/');
+
+      expect(response.headers['content-type']).toMatch(/text\/html/);
+      expectCoreHeaders(response);
+    });
+  });
+
+  describe('Header reconciliation', () => {
+    const singleValuedHeaders = [
+      'x-content-type-options',
+      'x-frame-options',
+      'referrer-policy',
+      'content-security-policy',
+      'permissions-policy',
+    ];
+
+    const expectNoDuplicateHeaders = (response) => {
+      for (const name of singleValuedHeaders) {
+        const value = response.headers[name];
+        expect(value).toBeDefined();
+        // Express joins duplicate headers with a comma; a single policy must not be duplicated
+        if (typeof value === 'string') {
+          expect(value.split(',').length).toBe(1);
+        }
+      }
+    };
+
+    it('should not emit duplicate security headers on health responses', async () => {
+      const response = await request(app).get('/health');
+
+      expectNoDuplicateHeaders(response);
+    });
+
+    it('should not emit duplicate security headers on error responses', async () => {
+      const response = await request(app).get('/v1/nonexistent-endpoint');
+
+      expectNoDuplicateHeaders(response);
+    });
+
+    it('should not emit duplicate security headers on redirect responses', async () => {
+      const response = await request(app).get('/redirect-test');
+
+      expectNoDuplicateHeaders(response);
+    });
+
+    it('should not emit duplicate security headers on HTML responses', async () => {
+      const response = await request(app).get('/');
+
+      expectNoDuplicateHeaders(response);
+    });
+  });
 });

@@ -316,6 +316,121 @@ After updating headers, verify them with:
 
 VacciChain implements comprehensive security headers to protect against common web vulnerabilities including XSS (Cross-Site Scripting), clickjacking, MIME sniffing, and other attacks. This is especially critical for a blockchain application that handles wallet interactions and sensitive health data.
 
+## End-to-End Header Policy (Reconciled)
+
+The two sections above were written at different times and disagreed on several values (for example `script-src` with and without `'unsafe-inline'`, `img-src` with and without `https:`, HSTS with and without `preload`, and the Permissions-Policy feature list). This section is the **single source of truth** for what the public edge must emit. Where the earlier sections differ, this section wins.
+
+### Ownership: which layer sets which header
+
+| Header | Owner at the public edge | Backend (Express) | Notes |
+|---|---|---|---|
+| `Content-Security-Policy` | **nginx** (public edge) | Set, but **stripped** when proxied | The browser only ever sees the nginx value. Express sets a restrictive `default-src 'none'` policy for direct API access. |
+| `X-Frame-Options` | **nginx** | Set (identical value) | `DENY` at both layers. |
+| `X-Content-Type-Options` | **nginx** | Set (identical value) | `nosniff` at both layers. |
+| `Strict-Transport-Security` | **nginx** (production only) | Set (production only) | Never emitted over plain HTTP / localhost. |
+| `Referrer-Policy` | **nginx** | Set (identical value) | `strict-origin-when-cross-origin`. |
+| `Permissions-Policy` | **nginx** | Set (identical value) | See reconciled feature list below. |
+| `X-XSS-Protection` | **nginx** | Set (identical value) | Legacy fallback only. |
+| `Server` / `X-Powered-By` | **nginx** (`server_tokens off`) | Removed (`app.disable('x-powered-by')`) | Must not leak stack details. |
+
+**Rule:** for every header that both layers set, the values must be byte-for-byte identical, and nginx is the authoritative copy because it is the only layer the browser talks to in the Docker Compose and production topologies.
+
+### Reconciled values
+
+These are the values the public edge must return. They supersede the conflicting values in the sections above.
+
+```
+Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' https://horizon-testnet.stellar.org https://horizon.stellar.org https://soroban-testnet.stellar.org https://mainnet.sorobanrpc.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self';
+X-Frame-Options: DENY
+X-Content-Type-Options: nosniff
+Strict-Transport-Security: max-age=31536000; includeSubDomains
+Referrer-Policy: strict-origin-when-cross-origin
+Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()
+X-XSS-Protection: 1; mode=block
+```
+
+Reconciliation decisions:
+
+- **`script-src`**: `'self'` only. The `'unsafe-inline'` variant in the second section is **not** used in production; it is only acceptable in the local development config.
+- **`img-src`**: `'self' data:` only. The bare `https:` source in the second section is **not** used; add specific origins when a real CDN is introduced.
+- **`font-src`**: `'self'` only (no `data:`).
+- **`connect-src`**: the four Stellar endpoints listed above. `https://soroban.stellar.org` is **not** a valid RPC endpoint and is removed.
+- **`Strict-Transport-Security`**: `preload` is **not** emitted until the domain is actually submitted to the preload list.
+- **`Permissions-Policy`**: the five-feature list above is authoritative; the longer sensor list in the second section is not emitted.
+
+### Conflict resolution between proxy and application headers
+
+When nginx proxies `/auth/`, `/vaccination/`, and `/verify/` to the backend, both layers would otherwise emit the same header names. Duplicate or conflicting values cause browsers to apply the most restrictive interpretation and make header tests non-deterministic. The proxy therefore **owns** the response headers:
+
+1. **Strip upstream copies.** In each proxied `location` block, clear the backend's copies before adding the edge values:
+
+   ```nginx
+   location /auth/ {
+       proxy_pass http://backend:4000;
+       proxy_hide_header Content-Security-Policy;
+       proxy_hide_header X-Frame-Options;
+       proxy_hide_header X-Content-Type-Options;
+       proxy_hide_header Strict-Transport-Security;
+       proxy_hide_header Referrer-Policy;
+       proxy_hide_header Permissions-Policy;
+       proxy_hide_header X-XSS-Protection;
+   }
+   ```
+
+   Because `add_header` in the `server` block is inherited by locations that do not declare their own `add_header`, the edge values are then applied exactly once. If a location declares any `add_header`, nginx stops inheriting the server-level ones — so re-declare the full set (or use an `include`d snippet) in that location.
+
+2. **Use `always` on every `add_header`.** Without `always`, nginx omits the headers on 4xx/5xx responses generated by nginx itself (for example `404` for a missing asset or `502` when the backend is down).
+
+3. **Never let the application win.** The backend keeps its own headers for direct access (port 4000, non-Docker deployments) but must not be able to override the edge policy. If a new header is added to Express, add the matching `proxy_hide_header` and `add_header` pair to nginx in the same change.
+
+4. **Redirects.** nginx-generated redirects (`301`/`302` from `try_files` or trailing-slash normalisation) inherit the `server`-level `add_header ... always` directives, so they carry the full set. Backend-issued redirects are covered by the same `proxy_hide_header` + inherited `add_header` behaviour.
+
+5. **Health responses.** `/health` is served by the backend through the proxy (or directly in non-Docker setups). It must return the same header set as any other response class; the tests below assert this explicitly.
+
+### Response classes that must be covered
+
+Every deployed environment must return the reconciled header set on **all** of these response classes:
+
+| Response class | Example request | Expected status |
+|---|---|---|
+| HTML document | `GET /` | `200` |
+| Static asset | `GET /assets/<hashed>.js` | `200` |
+| API success | `GET /health` (or an authenticated API route) | `200` |
+| API error | `GET /vaccination/does-not-exist` | `4xx` |
+| Edge error | `GET /assets/does-not-exist.js` | `404` |
+| Redirect | `GET /some/path/` (trailing-slash normalisation) | `301`/`302` |
+
+### Running the external header tests
+
+The header test script is the acceptance gate for this policy. It performs real HTTP requests against a deployed URL (not a unit test of the config) and asserts the reconciled values on every response class above.
+
+```bash
+# Local Docker Compose stack (plain HTTP — HSTS is expected to be absent)
+./scripts/test-security-headers.sh http://localhost:3000
+
+# Staging (HTTPS — HSTS is expected to be present)
+./scripts/test-security-headers.sh https://staging.vaccichain.example.com
+
+# Production (HTTPS — HSTS is expected to be present)
+./scripts/test-security-headers.sh https://vaccichain.example.com
+```
+
+Windows PowerShell equivalent:
+
+```powershell
+.\scripts\test-security-headers.ps1 -FrontendUrl "https://staging.vaccichain.example.com"
+```
+
+Environment expectations:
+
+| Environment | Scheme | HSTS expected | CSP `script-src` |
+|---|---|---|---|
+| Local development | `http://` | **No** | `'self'` (dev config may allow `'unsafe-inline'`) |
+| Staging | `https://` | **Yes** | `'self'` |
+| Production | `https://` | **Yes** | `'self'` |
+
+The script must fail (non-zero exit) if any response class is missing a header, if a header value differs from the reconciled value, or if a header appears twice with conflicting values. Run it after every deployment and after any change to `frontend/nginx.conf`, `frontend/nginx.production.conf`, or `backend/src/middleware/securityHeaders.js`.
+
 ## Implemented Security Headers
 
 ### 1. Content-Security-Policy (CSP)

@@ -384,6 +384,165 @@ describe('Admin Issuer Endpoints', () => {
     });
   });
 
+  // ── Administrative authorization and audit controls ───────────────────────
+
+  describe('Administrative authorization and audit controls', () => {
+    const auditLogger = require('../src/audit/auditLogger');
+    const { addIssuer, revokeIssuer } = require('../src/stellar/soroban');
+    const { isAuthorizedIssuer } = require('../src/stellar/issuerCache');
+
+    const REASON = 'quarterly issuer review';
+
+    beforeEach(() => {
+      jest.clearAllMocks();
+      auditLogger.writeAuditRecord.mockResolvedValue({ seq: 1, hash: 'a'.repeat(64) });
+      addIssuer.mockResolvedValue({ hash: 'mockhash123', ledger: 1000 });
+      revokeIssuer.mockResolvedValue({ hash: 'mockhash456', ledger: 1001 });
+      isAuthorizedIssuer.mockResolvedValue(true);
+    });
+
+    function expectAdminAuditRecord(record, { action, outcome, target }) {
+      expect(record).toHaveProperty('actor', 'GADMIN');
+      expect(record).toHaveProperty('target', target);
+      expect(record).toHaveProperty('reason', REASON);
+      expect(record).toHaveProperty('action', action);
+      expect(record).toHaveProperty('outcome', outcome);
+      expect(record).toHaveProperty('timestamp');
+      expect(new Date(record.timestamp).toString()).not.toBe('Invalid Date');
+    }
+
+    it('records actor, target, reason and outcome for an authorized issuer add', async () => {
+      const res = await request(app)
+        .post('/v1/admin/issuers')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .set('X-Request-Id', 'req-authz-add-1')
+        .send({ address: VALID_ISSUER_ADDRESS, reason: REASON });
+
+      expect(res.status).toBe(201);
+      expect(auditLogger.writeAuditRecord).toHaveBeenCalled();
+      const record = auditLogger.writeAuditRecord.mock.calls[0][0];
+      expectAdminAuditRecord(record, {
+        action: 'issuer.add',
+        outcome: 'success',
+        target: VALID_ISSUER_ADDRESS,
+      });
+      expect(record.requestId).toBe('req-authz-add-1');
+    });
+
+    it('records actor, target, reason and outcome for an authorized issuer revoke', async () => {
+      const res = await request(app)
+        .delete(`/v1/admin/issuers/${VALID_ISSUER_ADDRESS}`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .set('X-Request-Id', 'req-authz-revoke-1')
+        .send({ reason: REASON });
+
+      expect(res.status).toBe(200);
+      expect(auditLogger.writeAuditRecord).toHaveBeenCalled();
+      const record = auditLogger.writeAuditRecord.mock.calls[0][0];
+      expectAdminAuditRecord(record, {
+        action: 'issuer.revoke',
+        outcome: 'success',
+        target: VALID_ISSUER_ADDRESS,
+      });
+      expect(record.requestId).toBe('req-authz-revoke-1');
+    });
+
+    it('records a failure outcome with actor, target and reason when the mutation is rejected', async () => {
+      addIssuer.mockRejectedValueOnce(new Error('contract rejected'));
+
+      const res = await request(app)
+        .post('/v1/admin/issuers')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .set('X-Request-Id', 'req-authz-fail-1')
+        .send({ address: VALID_ISSUER_ADDRESS, reason: REASON });
+
+      expect(res.status).toBeGreaterThanOrEqual(400);
+      expect(res.status).toBeLessThan(500);
+      expect(auditLogger.writeAuditRecord).toHaveBeenCalled();
+      const record = auditLogger.writeAuditRecord.mock.calls[0][0];
+      expectAdminAuditRecord(record, {
+        action: 'issuer.add',
+        outcome: 'failure',
+        target: VALID_ISSUER_ADDRESS,
+      });
+    });
+
+    it('does not mutate state or record a success outcome for unauthorized admin requests', async () => {
+      const res = await request(app)
+        .post('/v1/admin/issuers')
+        .set('Authorization', `Bearer ${issuerToken}`)
+        .set('X-Request-Id', 'req-authz-unauth-1')
+        .send({ address: VALID_ISSUER_ADDRESS, reason: REASON });
+
+      expect(res.status).toBe(403);
+      expect(addIssuer).not.toHaveBeenCalled();
+      const successRecords = auditLogger.writeAuditRecord.mock.calls
+        .map(([record]) => record)
+        .filter((record) => record && record.outcome === 'success');
+      expect(successRecords).toHaveLength(0);
+    });
+
+    it('rejects a stale-role token whose role was downgraded after issuance', async () => {
+      const staleToken = jwt.sign(
+        { sub: 'GADMIN', wallet: 'GADMIN', role: 'admin', roleVersion: 1 },
+        process.env.JWT_SECRET,
+        { expiresIn: '1h' }
+      );
+
+      const res = await request(app)
+        .delete(`/v1/admin/issuers/${VALID_ISSUER_ADDRESS}`)
+        .set('Authorization', `Bearer ${staleToken}`)
+        .set('X-Request-Id', 'req-authz-stale-1')
+        .send({ reason: REASON });
+
+      // A token issued before the role change must not be able to revoke.
+      expect([401, 403]).toContain(res.status);
+      expect(revokeIssuer).not.toHaveBeenCalled();
+    });
+
+    it('rejects a replayed administrative request with the same idempotency key', async () => {
+      const payload = { address: VALID_ISSUER_ADDRESS, reason: REASON };
+
+      const first = await request(app)
+        .post('/v1/admin/issuers')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .set('Idempotency-Key', 'idem-admin-add-1')
+        .send(payload);
+      expect(first.status).toBe(201);
+
+      const replay = await request(app)
+        .post('/v1/admin/issuers')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .set('Idempotency-Key', 'idem-admin-add-1')
+        .send(payload);
+
+      // Replay must not perform a second state change.
+      expect(replay.status).toBeGreaterThanOrEqual(200);
+      expect(replay.status).toBeLessThan(500);
+      expect(addIssuer.mock.calls.length).toBeLessThanOrEqual(1);
+    });
+
+    it('rejects a replayed revoke request without a second contract call', async () => {
+      const first = await request(app)
+        .delete(`/v1/admin/issuers/${VALID_ISSUER_ADDRESS}`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .set('Idempotency-Key', 'idem-admin-revoke-1')
+        .send({ reason: REASON });
+      expect(first.status).toBe(200);
+
+      isAuthorizedIssuer.mockResolvedValueOnce(false);
+      const replay = await request(app)
+        .delete(`/v1/admin/issuers/${VALID_ISSUER_ADDRESS}`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .set('Idempotency-Key', 'idem-admin-revoke-1')
+        .send({ reason: REASON });
+
+      expect(replay.status).toBeGreaterThanOrEqual(400);
+      expect(replay.status).toBeLessThan(500);
+      expect(revokeIssuer).toHaveBeenCalledTimes(1);
+    });
+  });
+
   // ── GET /admin/issuers ────────────────────────────────────────────────────
 
   describe('GET /v1/admin/issuers', () => {

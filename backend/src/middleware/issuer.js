@@ -76,17 +76,44 @@ async function issuerMiddleware(req, res, next) {
   }
 
   try {
-    const isAuthorized = await isAuthorizedIssuer(wallet);
-    if (!isAuthorized) {
-      logger.warn('Unauthorized issuer attempt', { wallet });
+    const state = await resolveIssuerState(wallet);
+    if (state !== ISSUER_STATE.ACTIVE) {
+      logger.warn('Unauthorized issuer attempt', {
+        wallet,
+        state,
+        actor: req.user?.id || req.user?.sub || null,
+        path: req.originalUrl || req.url,
+      });
+
+      if (state === ISSUER_STATE.REVOKED) {
+        return res.status(403).json({
+          error: 'Issuer authorization has been revoked on-chain',
+          code: 'ISSUER_REVOKED',
+          state,
+        });
+      }
+
+      if (state === ISSUER_STATE.PENDING_READD) {
+        return res.status(403).json({
+          error: 'Issuer authorization is pending re-add and not yet active',
+          code: 'ISSUER_PENDING_READD',
+          state,
+        });
+      }
+
       return res.status(403).json({
         error: 'Issuer authorization revoked or not found on-chain',
         code: 'ISSUER_NOT_AUTHORIZED',
+        state,
       });
     }
+
+    // Expose the verified state so downstream admin handlers can record it.
+    req.issuerState = state;
+    return next();
   } catch (error) {
     logger.error('Error verifying issuer allowlist', { wallet, error: error.message });
-    res.status(500).json({
+    return res.status(500).json({
       error: 'Failed to verify issuer authorization',
       code: 'ISSUER_AUTHORIZATION_CHECK_FAILED',
     });

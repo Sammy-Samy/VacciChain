@@ -99,14 +99,53 @@ function resolveIssuer(req) {
   return 'anonymous';
 }
 
+// Administrative mutations must never be silently replayed: a replayed
+// request with the same idempotency key is rejected instead of returning the
+// cached outcome, and a missing key is refused outright so that every admin
+// mutation is traceable and non-replayable.
+const ADMIN_MUTATION_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+function isAdminMutation(req) {
+  if (!ADMIN_MUTATION_METHODS.has(String(req.method || '').toUpperCase())) return false;
+  if (req.isAdminMutation === true) return true;
+  if (req.adminMutation === true) return true;
+  if (req.route && req.route.admin === true) return true;
+  const baseUrl = String(req.baseUrl || '');
+  const originalUrl = String(req.originalUrl || req.url || '');
+  const path = `${baseUrl}${originalUrl}`.toLowerCase();
+  return /(^|\/)admin(\/|$)/.test(path) || /(^|\/)admin-/.test(path);
+}
+
+function adminReplayError(message) {
+  const err = new Error(message);
+  err.statusCode = 409;
+  err.code = 'ADMIN_REPLAY_REJECTED';
+  return err;
+}
+
 function idempotency(req, res, next) {
+  const adminMutation = isAdminMutation(req);
   const rawKey = req.headers['idempotency-key'];
-  if (!rawKey) return next(); // missing key — not idempotent, pass through
+  if (!rawKey) {
+    if (adminMutation) {
+      return res
+        .status(400)
+        .json({ error: 'Idempotency-Key header is required for administrative mutations' });
+    }
+    return next(); // missing key — not idempotent, pass through
+  }
 
   // Normalize the key so header casing/whitespace does not create duplicates.
   const key = Array.isArray(rawKey) ? rawKey[0] : String(rawKey);
   const normalizedKey = String(key).trim();
-  if (!normalizedKey) return next();
+  if (!normalizedKey) {
+    if (adminMutation) {
+      return res
+        .status(400)
+        .json({ error: 'Idempotency-Key header is required for administrative mutations' });
+    }
+    return next();
+  }
 
   let conn;
   try {
@@ -152,6 +191,10 @@ function idempotency(req, res, next) {
         const err = new Error('Idempotency key reused with a different payload');
         err.statusCode = 409;
         throw err;
+      } else if (adminMutation) {
+        // Administrative mutations are never replayed: reject the duplicate
+        // so a captured request cannot be re-submitted to repeat the action.
+        throw adminReplayError('Replayed administrative request rejected');
       } else {
         // Replay: return the original outcome.
         let body;
@@ -169,7 +212,12 @@ function idempotency(req, res, next) {
     const pending = inFlight.get(normalizedKey);
     if (pending) {
       const result = await pending;
-      if (result) return { cached: result };
+      if (result) {
+        if (adminMutation) {
+          throw adminReplayError('Replayed administrative request rejected');
+        }
+        return { cached: result };
+      }
       // The in-flight request failed to produce a cacheable response; fall
       // through and execute this request.
     }
@@ -294,3 +342,4 @@ module.exports.getRecord = getRecord;
 module.exports.setDb = setDb;
 module.exports.hashPayload = hashPayload;
 module.exports.TTL_MS = TTL_MS;
+module.exports.isAdminMutation = isAdminMutation;

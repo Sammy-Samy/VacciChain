@@ -24,6 +24,7 @@ const securityHeaders = require('./middleware/securityHeaders');
 const { getRpcServer } = require('./stellar/soroban');
 const { getHealthStatus, getReadinessStatus, startHealthProbe } = require('./health');
 const { getDbReadiness } = require('./indexer/db');
+const { getLivenessStatus } = require('./health');
 
 const requestId = require('./middleware/requestId');
 const { sanitizeInputs } = require('./middleware/sanitize');
@@ -94,6 +95,9 @@ function isShuttingDown() {
 }
 
 // Registered early so every request (including rejected ones) is accounted for.
+// Security headers are applied before the drain check so that even 503
+// responses emitted while shutting down carry the full header set.
+app.use(securityHeaders);
 app.use((req, res, next) => {
   if (shuttingDown) {
     res.setHeader('Connection', 'close');
@@ -132,7 +136,6 @@ app.use(cors({
   credentials: true,
   optionsSuccessStatus: 204,
 }));
-app.use(securityHeaders);
 app.use(express.json({ limit: config.BODY_LIMIT }));
 // Request ID must be assigned before audit logging so every audit entry
 // can be correlated with the originating request.
@@ -194,7 +197,12 @@ app.get('/admin/jobs/status', (_req, res) => {
   res.json(getJobStatus({ poller: getPollerStatus() }));
 });
 
-// Global error handler — must be registered after all routes
+// Global error handler — must be registered after all routes.
+// Re-assert security headers here so responses produced by the error handler
+// (or by middleware that bypassed the normal chain) never lose them.
+app.use((req, res, next) => {
+  securityHeaders(req, res, () => next());
+});
 app.use(errorHandler);
 
 
@@ -255,6 +263,14 @@ app.get('/health', async (_req, res) => {
 app.get('/ready', async (_req, res) => {
   const body = getReadinessStatus();
   res.status(body.status === 'ready' ? 200 : 503).json(body);
+});
+
+// Catch-all 404 handler — registered after all routes so unknown paths still
+// receive the security header set before the error handler formats the body.
+app.use((req, res, next) => {
+  const err = new Error('Not Found');
+  err.status = 404;
+  next(err);
 });
 
 if (require.main === module) {
